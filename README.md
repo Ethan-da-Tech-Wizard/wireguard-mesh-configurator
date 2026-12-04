@@ -35,6 +35,12 @@ Initialization generates keys and writes a blueprint; generated configuration ma
 
 The configuration generator does not replace WireGuard installation, firewall setup, routing review, or real connectivity testing.
 
+## Live Execution Proof (Real Run)
+
+Verbatim terminal capture of initializing a 3-node full-mesh blueprint, visualizing its topology and cryptokey routing matrix, generating per-node `wg0.conf` files, and passing the automated audit:
+
+![Real live terminal run of wireguard-mesh-configurator](assets/live-run-screenshot.png)
+
 ## Visual Walkthrough & Execution Previews
 
 ### 1. WireGuard Mesh Topology & Cryptokey Routing Visualizer
