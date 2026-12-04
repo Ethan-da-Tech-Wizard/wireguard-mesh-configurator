@@ -17,8 +17,10 @@
 import ipaddress
 ## JSON parsing module for serializing and deserializing mesh blueprints
 import json
-## Operating system interface for POSIX file permissions (chmod 0600)
+## Operating system interface for POSIX file permissions (atomic 0600)
 import os
+## Regular expressions for strict identifier validation
+import re
 ## Object-oriented filesystem path manipulation
 from pathlib import Path
 ## Type hinting annotations
@@ -40,6 +42,59 @@ from meshguard.crypto import (
     generate_preshared_key,
     validate_key_format,
 )
+
+## Strict filesystem-safe identifier pattern (no slashes, whitespace, or shell metacharacters)
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_safe_identifier(value: str, label: str) -> str:
+    """
+    Validates a filesystem-safe identifier (node_name or interface_name).
+
+    Rejects empty strings, leading '.', '..' sequences, forward/back slashes,
+    and any character outside ^[A-Za-z0-9._-]+$.
+    """
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith(".")
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or not _SAFE_IDENTIFIER_RE.fullmatch(value)
+    ):
+        raise ValueError(
+            f"Invalid {label} {value!r}: must match ^[A-Za-z0-9._-]+$, "
+            "not be empty, not start with '.', and not contain '..', '/', or '\\'."
+        )
+    return value
+
+
+def _ensure_within_base(target_path: Path, base_dir: Path) -> Path:
+    """Verifies that target_path resolves strictly inside base_dir."""
+    resolved_base = base_dir.resolve()
+    resolved_target = target_path.resolve()
+    if not resolved_target.is_relative_to(resolved_base):
+        raise ValueError(
+            f"Path traversal detected: {target_path!s} escapes output directory {base_dir!s}"
+        )
+    return resolved_target
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    """
+    Atomically creates or truncates a secret-bearing file with 0o600 permissions.
+
+    Uses os.open(..., 0o600) plus os.fchmod(fd, 0o600) before writing so private
+    or preshared keys are never exposed with broader permissions on disk.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        try:
+            os.fchmod(handle.fileno(), 0o600)
+        except (AttributeError, OSError):
+            pass  ## Handle Windows or restrictive non-POSIX environments gracefully
+        handle.write(content)
 
 
 class MeshGenerator:
@@ -336,43 +391,53 @@ class MeshGenerator:
         Returns:
             Dictionary mapping node names to their generated .conf file paths.
         """
+        ## Validate interface_name before creating any directories or files
+        _validate_safe_identifier(interface_name, "interface_name")
+
+        ## Compile all configurations in memory and validate all node names upfront
+        generated = self.generate_all()
+        for node_name in generated:
+            _validate_safe_identifier(node_name, "node_name")
+
         ## Ensure base output directory exists
         base_dir = Path(output_dir)
         base_dir.mkdir(parents=True, exist_ok=True)
 
-        ## Compile all configurations in memory
-        generated = self.generate_all()
         result_paths: Dict[str, Path] = {}
 
         ## Write files for each node
         for node_name, wg_config in generated.items():
-            ## Create node-specific directory
+            ## Create node-specific directory after verifying containment
             node_dir = base_dir / node_name
+            _ensure_within_base(node_dir, base_dir)
             node_dir.mkdir(parents=True, exist_ok=True)
 
-            ## Write standard wg-quick configuration with secure POSIX permissions (0600)
+            ## Write standard wg-quick configuration atomically with strict 0o600 permissions
             conf_path = node_dir / f"{interface_name}.conf"
-            conf_path.write_text(wg_config.to_wg_quick(), encoding="utf-8")
-            try:
-                os.chmod(conf_path, 0o600)
-            except OSError:
-                pass  ## Handle Windows or restrictive non-POSIX environments gracefully
+            _ensure_within_base(conf_path, base_dir)
+            _write_secret_file(conf_path, wg_config.to_wg_quick())
             result_paths[node_name] = conf_path
 
             ## Optionally generate Linux systemd unit and networkd files
             if include_systemd_units:
                 ## Generate systemd-networkd directory and files
                 networkd_dir = node_dir / "systemd-networkd"
+                _ensure_within_base(networkd_dir, base_dir)
                 networkd_dir.mkdir(parents=True, exist_ok=True)
                 net_files = wg_config.to_systemd_networkd(interface_name)
                 for fname, content in net_files.items():
-                    (networkd_dir / fname).write_text(content, encoding="utf-8")
+                    net_file_path = networkd_dir / fname
+                    _ensure_within_base(net_file_path, base_dir)
+                    if fname.endswith(".netdev"):
+                        _write_secret_file(net_file_path, content)
+                    else:
+                        net_file_path.write_text(content, encoding="utf-8")
 
                 ## Generate Linux standard systemd service unit
                 systemd_service = self.generate_systemd_service_unit(interface_name)
-                (node_dir / f"wg-quick@{interface_name}.service").write_text(
-                    systemd_service, encoding="utf-8"
-                )
+                service_path = node_dir / f"wg-quick@{interface_name}.service"
+                _ensure_within_base(service_path, base_dir)
+                service_path.write_text(systemd_service, encoding="utf-8")
 
         ## Return dictionary mapping node names to generated configuration file paths
         return result_paths
@@ -388,6 +453,7 @@ class MeshGenerator:
         - Tears down tunnel via /usr/bin/wg-quick down %i.
         - Restarts on failure.
         """
+        _validate_safe_identifier(interface_name, "interface_name")
         ## Return production unit template formatted with the target interface name
         return f"""# /etc/systemd/system/wg-quick@{interface_name}.service
 # Production systemd service unit for WireGuard Quick interface

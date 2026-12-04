@@ -26,6 +26,8 @@ import os
 from pathlib import Path
 ## High-level file operations for directory removal
 import shutil
+## File permission bit masks for verifying strict POSIX modes (0o600)
+import stat
 ## System-level parameters and exit handlers
 import sys
 ## Temporary directory and file generation for isolated test environments
@@ -377,6 +379,76 @@ class TestGenerator(unittest.TestCase):
             self.assertTrue((node_a_dir / "wg-quick@wg0.service").exists())
             self.assertTrue((node_a_dir / "systemd-networkd" / "wg0.netdev").exists())
             self.assertTrue((node_a_dir / "systemd-networkd" / "wg0.network").exists())
+
+    def test_export_secret_files_enforce_0o600_permissions(self):
+        """Verifies exported .conf and .netdev files have exact 0o600 POSIX permissions."""
+        nodes = [
+            Node(
+                name="node-sec",
+                mesh_ips=["10.100.0.1/24"],
+                public_key=self.pub1,
+                private_key=self.priv1,
+                endpoint="node-sec.example.com:51820",
+            ),
+        ]
+        mesh = MeshConfig(network_name="perm-mesh", nodes=nodes)
+        gen = MeshGenerator(mesh)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = gen.export_configs(tmpdir, interface_name="wg0", include_systemd_units=True)
+            conf_path = paths["node-sec"]
+            netdev_path = Path(tmpdir) / "node-sec" / "systemd-networkd" / "wg0.netdev"
+
+            self.assertEqual(stat.S_IMODE(conf_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(netdev_path.stat().st_mode), 0o600)
+
+            ## Pre-existing overly permissive files must also be tightened to 0o600 on re-export
+            conf_path.chmod(0o644)
+            netdev_path.chmod(0o644)
+            gen.export_configs(tmpdir, interface_name="wg0", include_systemd_units=True)
+            self.assertEqual(stat.S_IMODE(conf_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(netdev_path.stat().st_mode), 0o600)
+
+    def test_export_rejects_path_traversal_node_name(self):
+        """Verifies path traversal and unsafe node_name values raise ValueError."""
+        bad_names = ["../escape", "..", ".hidden", "", "sub/dir", "sub\\dir", "a..b"]
+        for bad_name in bad_names:
+            with self.subTest(node_name=bad_name):
+                nodes = [
+                    Node(
+                        name=bad_name,
+                        mesh_ips=["10.100.0.1/24"],
+                        public_key=self.pub1,
+                        private_key=self.priv1,
+                    ),
+                ]
+                mesh = MeshConfig(network_name="traversal-mesh", nodes=nodes)
+                gen = MeshGenerator(mesh)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with self.assertRaises(ValueError):
+                        gen.export_configs(tmpdir, interface_name="wg0", include_systemd_units=True)
+
+    def test_export_rejects_path_traversal_interface_name(self):
+        """Verifies path traversal and unsafe interface_name values raise ValueError."""
+        nodes = [
+            Node(
+                name="node-safe",
+                mesh_ips=["10.100.0.1/24"],
+                public_key=self.pub1,
+                private_key=self.priv1,
+            ),
+        ]
+        mesh = MeshConfig(network_name="traversal-mesh", nodes=nodes)
+        gen = MeshGenerator(mesh)
+
+        bad_interfaces = ["../../evil", "..", ".wg0", "", "wg/0", "wg\\0", "wg..0"]
+        for bad_iface in bad_interfaces:
+            with self.subTest(interface_name=bad_iface):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with self.assertRaises(ValueError):
+                        gen.export_configs(tmpdir, interface_name=bad_iface, include_systemd_units=True)
+                with self.assertRaises(ValueError):
+                    MeshGenerator.generate_systemd_service_unit(bad_iface)
 
 
 class TestAuditor(unittest.TestCase):
